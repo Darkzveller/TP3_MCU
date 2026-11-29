@@ -1,5 +1,5 @@
 /* TP3 MCU - Identification DS2401 - STM32F103RB / CMSIS */
-#define NON_BLOQUANT 0  /* 1 = non bloquant ; 0 = bloquant */
+#define NON_BLOQUANT 1  /* 1 = non bloquant ; 0 = bloquant */
 #define FREQUENCE_BADGE_HZ 10U
 
 /* Tests unitaires de la partie 2.4, uniquement en mode bloquant :
