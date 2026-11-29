@@ -1,3 +1,28 @@
+/* TP3 MCU - Identification DS2401 - STM32F103RB / CMSIS */
+#define NON_BLOQUANT 0  /* 1 = non bloquant ; 0 = bloquant */
+#define FREQUENCE_BADGE_HZ 10U
+
+/* Tests unitaires de la partie 2.4, uniquement en mode bloquant :
+ * 0 = lecture complete du badge a 10 Hz (normal)
+ * 1 = RESET ; 2 = WRITE 1 ; 3 = WRITE 0 ; 4 = READ
+ * Les tests isoles repetent le motif avec une pause de 1 ms (sujet). */
+#define TEST_MOTIF_BLOQUANT 0
+
+#if (NON_BLOQUANT != 0) && (NON_BLOQUANT != 1)
+#error NON_BLOQUANT doit valoir 0 ou 1
+#endif
+#if FREQUENCE_BADGE_HZ == 0U
+#error Frequence nulle interdite
+#elif (1000U % FREQUENCE_BADGE_HZ) != 0U
+#error Frequence incompatible avec un SysTick de 1 ms
+#endif
+#if TEST_MOTIF_BLOQUANT < 0 || TEST_MOTIF_BLOQUANT > 4
+#error TEST_MOTIF_BLOQUANT invalide
+#endif
+#define PERIODE_BADGE_MS (1000U / FREQUENCE_BADGE_HZ)
+#define TIMEOUT_TRANSACTION_MS 50U
+
+/* ======================== PARTIE COMMUNE ======================== */
 #include "stm32f10x.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -272,90 +297,7 @@ void config_usart2(uint32_t cpu_freq_hz, uint32_t baudrate)
 					(1U << 3) |
 					(1U << 2));
 }
-/*
- * Envoie un caractère sur USART2
- */
-void Serial_WriteChar(char c)
-{
-	/* Attendre que le registre de transmission soit vide */
-	while (!(USART2->SR & USART_SR_TXE))
-	{
-	}
-
-	/* Envoyer le caractère */
-	USART2->DR = (uint8_t)c;
-}
-
-/*
- * Envoie une chaîne de caractères
- */
-void Serial_WriteString(const char *str)
-{
-	while (*str != '\0')
-	{
-		Serial_WriteChar(*str);
-		str++;
-	}
-}
-
-/*
- * Fonction équivalente à printf()
- *
- * Exemple :
- *
- * Serial_Print("Bonjour\r\n");
- * Serial_Print("Valeur = %d\r\n", valeur);
- * Serial_Print("X=%d Y=%d Z=%d\r\n", x, y, z);
- */
-void Serial_Print(const char *format, ...)
-{
-	char buffer[128];
-
-	va_list args;
-
-	/* Récupération des arguments après format */
-	va_start(args, format);
-
-	/* Transformation en chaîne de caractères */
-	vsnprintf(buffer, sizeof(buffer), format, args);
-
-	va_end(args);
-
-	/* Envoi sur USART2 */
-	Serial_WriteString(buffer);
-}
-/*
- * Equivalent de Serial.println()
- *
- * Ajoute automatiquement :
- *
- * \r = retour au début de la ligne
- * \n = passage à la ligne suivante
- */
-void Serial_Println(const char *format, ...)
-{
-	char buffer[128];
-
-	va_list args;
-
-	va_start(args, format);
-
-	vsnprintf(buffer, sizeof(buffer), format, args);
-
-	va_end(args);
-
-	Serial_WriteString(buffer);
-
-	/*
-	 * Retour au début de la ligne
-	 */
-	Serial_WriteChar('\r');
-
-	/*
-	 * Passage à la ligne suivante
-	 */
-	Serial_WriteChar('\n');
-}
+#include <stdbool.h>
 
 /* TP3 : identification par badge DS2401 - STM32F103RB / CMSIS.
  * TIM3 remap partiel : PB4 = DQ (CH1), PB5 = espion (CH2), CH3 interne.
@@ -363,7 +305,6 @@ void Serial_Println(const char *format, ...)
  * DQ doit avoir une resistance de 3,3 kOhm (ou 4,7 kOhm) vers 3,3 V.
  * PA6/PA7 restent disponibles pour SPI1.
  */
-#include <stdbool.h>
 
 #define OC1(mode) ((uint32_t)(mode) << 4)
 #define OC2(mode) ((uint32_t)(mode) << 12)
@@ -392,38 +333,21 @@ void Serial_Println(const char *format, ...)
 
 volatile uint8_t etat_one_wire = 1U;
 volatile uint8_t motif_one_wire_fini = 1U;
-volatile uint8_t NUM_Bit_Onewire = 0U;
-volatile uint8_t Octet_data_Onewire = 0U;
 volatile uint8_t Status_Onewire = 0U;
 volatile uint8_t FLAG_BADGE = 0U;
 static volatile uint32_t temps_ms = 0U;
 static volatile uint8_t demande_badge = 0U;
-static volatile uint8_t tempo_100ms = 0U;
+static volatile uint32_t tempo_badge_ms = 0U;
 static uint8_t badge_rom[OW_ROM_SIZE];
-static volatile uint8_t index_rom = 0U;
 static bool timer_ok = false;
 
-/* Diagnostic : capture sans printf dans les interruptions.
- * Les tableaux contiennent les mesures du dernier octet lu. */
+/* Diagnostics consultables dans le debugger Keil, sans saturer USART2. */
 static volatile uint16_t diag_reset_cnt;
-static volatile uint8_t diag_reset_sample;
-static volatile uint8_t diag_reset_end;
+static volatile uint8_t diag_reset_sample, diag_reset_end;
 static volatile uint16_t diag_read_cnt[8][8];
-static volatile uint8_t diag_read_sample[8][8];
-static volatile uint8_t diag_read_end[8][8];
-
-/* Machine a etats executee uniquement dans l'interruption TIM3, sauf
- * l'amorcage d'une operation lorsque le timer est arrete. */
-typedef enum {
-    OW_IT_REPOS, OW_IT_RESET, OW_IT_ENVOI, OW_IT_RECEPTION
-} OW_IT_State;
-volatile OW_IT_State MAE_Onewire_It = OW_IT_REPOS;
-
-typedef enum {
-    BADGE_REPOS, BADGE_ATTENTE_RESET, BADGE_ATTENTE_ENVOI,
-    BADGE_ATTENTE_RECEPTION
-} OW_Badge_State;
-OW_Badge_State MAE_Onewire_Badge = BADGE_REPOS;
+static volatile uint8_t diag_read_sample[8][8], diag_read_end[8][8];
+/* Compteur de transactions lancees, observable dans Keil. */
+volatile uint32_t nombre_interrogations = 0U;
 
 /* ===== GPIO et LED : actives a 0 (cathodes vers GPIO) ===== */
 static void LED_Rouge(uint8_t on)
@@ -451,37 +375,10 @@ static void LED_Carte(uint8_t on)
 void SysTick_Handler(void)
 {
     temps_ms++;
-    if (++tempo_100ms >= 100U) {
-        tempo_100ms = 0U;
+    if (++tempo_badge_ms >= PERIODE_BADGE_MS) {
+        tempo_badge_ms = 0U;
         demande_badge = 1U;
     }
-}
-
-static void delay_ms(uint32_t ms)
-{
-    uint32_t depart = temps_ms;
-    while ((uint32_t)(temps_ms - depart) < ms) { }
-}
-
-/* Test execute une seule fois au demarrage, avant la lecture du badge. */
-void Test_LED(void)
-{
-    LED_Rouge(0U);
-    LED_Verte(0U);
-
-    Serial_Println("Test LED rouge (PB0)");
-    LED_Rouge(1U);
-    delay_ms(500U);
-    LED_Rouge(0U);
-    delay_ms(200U);
-
-    Serial_Println("Test LED verte (PB1)");
-    LED_Verte(1U);
-    delay_ms(500U);
-    LED_Verte(0U);
-    delay_ms(200U);
-
-    Serial_Println("Fin du test LED");
 }
 
 /* ===== Partie 2.1 : broches OneWire ===== */
@@ -567,7 +464,256 @@ static void motif_ecriture(uint8_t bit)
 }
 static void motif_lecture(void) { init_motif(OW_READ_D1, OW_READ_D2, OW_SLOT_D3); }
 
-/* ===== Parties 2.3 et 3 : interruptions CH2/CH3 ===== */
+/* CRC Dallas / Maxim : x^8 + x^5 + x^4 + 1 (forme reflechie 0x8C). */
+uint8_t ONEWIRE_CRC8(const uint8_t *data, uint8_t taille)
+{
+    uint8_t crc = 0U, i, j, octet, mix;
+    for (i = 0U; i < taille; i++) {
+        octet = data[i];
+        for (j = 0U; j < 8U; j++) {
+            mix = (uint8_t)((crc ^ octet) & 1U);
+            crc >>= 1;
+            if (mix) crc ^= 0x8CU;
+            octet >>= 1;
+        }
+    }
+    return crc;
+}
+static bool ROM_valide(const uint8_t rom[OW_ROM_SIZE])
+{
+    return rom[0] == 0x01U && ONEWIRE_CRC8(rom, 7U) == rom[7];
+}
+
+static bool prendre_demande_badge(void)
+{
+    uint32_t masque = __get_PRIMASK();
+    bool demande;
+    __disable_irq();
+    demande = demande_badge != 0U;
+    demande_badge = 0U;
+    __set_PRIMASK(masque);
+    return demande;
+}
+
+static void relancer_tempo_badge(void)
+{
+    uint32_t masque = __get_PRIMASK();
+    __disable_irq();
+    demande_badge = 0U;
+    tempo_badge_ms = 0U;
+    __set_PRIMASK(masque);
+}
+
+/* Remet le bus au repos si une interruption TIM3 manque. */
+static void arreter_motif(void)
+{
+    uint32_t masque = __get_PRIMASK();
+    __disable_irq();
+    TIM3->DIER = 0U;
+    TIM3->CR1 &= ~TIM_CR1_CEN;
+    TIM3->CCMR1 = OC1(FORCE_ACTIF) | OC2(FORCE_INACTIF);
+    TIM3->SR = 0U;
+    NVIC_ClearPendingIRQ(TIM3_IRQn);
+    motif_one_wire_fini = 1U;
+    Status_Onewire = 0U;
+    __set_PRIMASK(masque);
+}
+
+/* Initialisation commune sans temporisation active. */
+static bool init_materiel(void)
+{
+    SystemCoreClockUpdate();
+    config_usart2(SystemCoreClock, 9600U);
+    init_led();
+    if (SysTick_Config(SystemCoreClock / 1000U) != 0U) return false;
+    NVIC_SetPriority(SysTick_IRQn, 3U);
+    init_timer();
+    if (!timer_ok) return false;
+    init_pin_onewire();
+    return true;
+}
+
+/* Les fonctions serie ont une implementation propre a chaque mode. */
+void Serial_WriteChar(char c);
+void Serial_WriteString(const char *str);
+/*
+ * Fonction équivalente à printf()
+ *
+ * Exemple :
+ *
+ * Serial_Print("Bonjour\r\n");
+ * Serial_Print("Valeur = %d\r\n", valeur);
+ * Serial_Print("X=%d Y=%d Z=%d\r\n", x, y, z);
+ */
+void Serial_Print(const char *format, ...)
+{
+	char buffer[128];
+
+	va_list args;
+
+	/* Récupération des arguments après format */
+	va_start(args, format);
+
+	/* Transformation en chaîne de caractères */
+	vsnprintf(buffer, sizeof(buffer), format, args);
+
+	va_end(args);
+
+	/* Envoi sur USART2 */
+	Serial_WriteString(buffer);
+}
+/*
+ * Equivalent de Serial.println()
+ *
+ * Ajoute automatiquement :
+ *
+ * \r = retour au début de la ligne
+ * \n = passage à la ligne suivante
+ */
+void Serial_Println(const char *format, ...)
+{
+	char buffer[128];
+
+	va_list args;
+
+	va_start(args, format);
+
+	vsnprintf(buffer, sizeof(buffer), format, args);
+
+	va_end(args);
+
+	Serial_WriteString(buffer);
+
+	/*
+	 * Retour au début de la ligne
+	 */
+	Serial_WriteChar('\r');
+
+	/*
+	 * Passage à la ligne suivante
+	 */
+	Serial_WriteChar('\n');
+}
+
+/* Une seule ligne courte par interrogation (9600 bauds, 8N1). */
+static void erreur_bus(const char *message)
+{
+    LED_Carte(0U); LED_Verte(0U); LED_Rouge(1U);
+    Serial_Println("[ERREUR] %s", message);
+}
+
+static void badge_absent(void)
+{
+    LED_Carte(0U); LED_Verte(0U); LED_Rouge(0U);
+    Serial_Println("[ABSENT] Aucun badge");
+}
+
+static void verifier_rom(void)
+{
+    uint8_t i, bit;
+    for (i = 0U; i < OW_ROM_SIZE; ++i) {
+        for (bit = 0U; bit < 8U; ++bit) {
+            if (!diag_read_end[i][bit]) {
+                erreur_bus("DQ bas en fin de creneau");
+                return;
+            }
+            if (diag_read_cnt[i][bit] > 15U) {
+                erreur_bus("Lecture tardive (>15 us)");
+                return;
+            }
+        }
+    }
+    if (!ROM_valide(badge_rom)) {
+        erreur_bus("Famille ou CRC incorrect");
+        return;
+    }
+    LED_Carte(1U); LED_Rouge(0U); LED_Verte(1U);
+    FLAG_BADGE |= FLAG_BADGE_VU;
+}
+
+static void envoyer_badge_si_vu(void)
+{
+    if (FLAG_BADGE & FLAG_BADGE_VU) {
+        Serial_Println("[OK DS2401] ROM: %02X %02X %02X %02X %02X %02X %02X %02X",
+            (unsigned)badge_rom[0], (unsigned)badge_rom[1],
+            (unsigned)badge_rom[2], (unsigned)badge_rom[3],
+            (unsigned)badge_rom[4], (unsigned)badge_rom[5],
+            (unsigned)badge_rom[6], (unsigned)badge_rom[7]);
+        FLAG_BADGE &= (uint8_t)~FLAG_BADGE_VU;
+    }
+}
+
+#if NON_BLOQUANT
+/* ===============================================================
+ * PARTIE 3 : VERSION NON BLOQUANTE
+ * Aucune attente active de TIM3, de SysTick ou de l'USART2.
+ * =============================================================== */
+
+/* USART2 non bloquant : file FIFO, videe au fil du main.
+ * Un seul producteur/consommateur (main), aucun acces depuis une IT.
+ * En cas de saturation, le caractere est abandonne, jamais d'attente. */
+#define SERIAL_FIFO_SIZE 512U
+static char serial_fifo[SERIAL_FIFO_SIZE];
+static uint16_t serial_head, serial_tail;
+volatile uint32_t serial_octets_perdus;
+
+void Serial_WriteChar(char c)
+{
+    uint16_t next = (uint16_t)((serial_head + 1U) % SERIAL_FIFO_SIZE);
+    if (next == serial_tail) { serial_octets_perdus++; return; }
+    serial_fifo[serial_head] = c;
+    serial_head = next;
+}
+
+void Serial_WriteString(const char *str)
+{
+    while (*str != '\0') Serial_WriteChar(*str++); /* Parcours fini en RAM. */
+}
+
+static void Serial_Service(void)
+{
+    if (serial_head != serial_tail && (USART2->SR & USART_SR_TXE)) {
+        USART2->DR = (uint8_t)serial_fifo[serial_tail];
+        serial_tail = (uint16_t)((serial_tail + 1U) % SERIAL_FIFO_SIZE);
+    }
+}
+
+/* Test LED non bloquant, execute une fois au demarrage. */
+static bool Test_LED_NB(void)
+{
+    static uint8_t phase = 0U;
+    static uint32_t debut;
+    uint32_t now = temps_ms;
+    switch (phase) {
+    case 0: Serial_Println("Test LED rouge (PB0)"); LED_Rouge(1U);
+            debut = now; phase = 1U; break;
+    case 1: if (now - debut >= 500U) { LED_Rouge(0U); debut = now; phase = 2U; } break;
+    case 2: if (now - debut >= 200U) { Serial_Println("Test LED verte (PB1)");
+            LED_Verte(1U); debut = now; phase = 3U; } break;
+    case 3: if (now - debut >= 500U) { LED_Verte(0U); debut = now; phase = 4U; } break;
+    case 4: if (now - debut >= 200U) { Serial_Println("Fin du test LED"); phase = 5U; } break;
+    default: return true;
+    }
+    return false;
+}
+
+volatile uint8_t NUM_Bit_Onewire = 0U;
+volatile uint8_t Octet_data_Onewire = 0U;
+static volatile uint8_t index_rom = 0U;
+/* Machine a etats executee uniquement dans l'interruption TIM3, sauf
+ * l'amorcage d'une operation lorsque le timer est arrete. */
+typedef enum {
+    OW_IT_REPOS, OW_IT_RESET, OW_IT_ENVOI, OW_IT_RECEPTION
+} OW_IT_State;
+volatile OW_IT_State MAE_Onewire_It = OW_IT_REPOS;
+
+typedef enum {
+    BADGE_REPOS, BADGE_ATTENTE_RESET, BADGE_ATTENTE_ENVOI,
+    BADGE_ATTENTE_RECEPTION
+} OW_Badge_State;
+OW_Badge_State MAE_Onewire_Badge = BADGE_REPOS;
+
+/* MAE 1 : interruptions TIM3 CH2/CH3, enchainement automatique des bits. */
 void TIM3_IRQHandler(void)
 {
     uint16_t sample_time;
@@ -628,26 +774,6 @@ void TIM3_IRQHandler(void)
     }
 }
 
-/* CRC Dallas / Maxim : x^8 + x^5 + x^4 + 1 (forme reflechie 0x8C). */
-uint8_t ONEWIRE_CRC8(const uint8_t *data, uint8_t taille)
-{
-    uint8_t crc = 0U, i, j, octet, mix;
-    for (i = 0U; i < taille; i++) {
-        octet = data[i];
-        for (j = 0U; j < 8U; j++) {
-            mix = (uint8_t)((crc ^ octet) & 1U);
-            crc >>= 1;
-            if (mix) crc ^= 0x8CU;
-            octet >>= 1;
-        }
-    }
-    return crc;
-}
-static bool ROM_valide(const uint8_t rom[OW_ROM_SIZE])
-{
-    return rom[0] == 0x01U && ONEWIRE_CRC8(rom, 7U) == rom[7];
-}
-
 /* ===== Partie 3 : lecture non bloquante, machine a etats dans le main =====
  * Les amorcages suivants ne sont executes que lorsque l'IT a fini.
  * Le TIM3 ne tourne pas pendant les modifications des variables partagees.
@@ -675,83 +801,24 @@ static void LECTURE_OCTET_ONEWIRE_NB(void)
     motif_lecture();
 }
 
-static bool prendre_demande_badge(void)
-{
-    uint32_t masque = __get_PRIMASK();
-    bool demande;
-    __disable_irq();
-    demande = demande_badge != 0U;
-    demande_badge = 0U;
-    __set_PRIMASK(masque);
-    return demande;
-}
-
-/* Les captures sont imprimees dans le main apres la transaction.
- * Un groupe de huit caracteres correspond a b0 ... b7 sur le fil. */
-static uint32_t tentative;
+/* MAE 2 : gestion du badge dans le main, aucun while d'attente. */
 static uint32_t debut_transaction;
-static uint32_t dernier_rapport;
-static void erreur_bus(const char *message)
-{
-    LED_Carte(0U);
-    LED_Verte(0U);
-    LED_Rouge(1U);
-    Serial_Println("[ERREUR] %s", message);
-}
-
-static void rapport_rom(void)
-{
-    uint8_t i, bit;
-    bool fin_basse = false, lecture_tardive = false;
-    for (i = 0; i < OW_ROM_SIZE; ++i) {
-        char bits[9], fins[9];
-        uint16_t min = 65535U, max = 0;
-        for (bit = 0; bit < 8U; ++bit) {
-            uint16_t t = diag_read_cnt[i][bit];
-            bits[bit] = diag_read_sample[i][bit] ? '1' : '0';
-            fins[bit] = diag_read_end[i][bit] ? '1' : '0';
-            if (fins[bit] == '0') fin_basse = true;
-            if (t > 15U) lecture_tardive = true;
-            if (t < min) min = t;
-            if (t > max) max = t;
-        }
-        bits[8] = fins[8] = 0;
-        Serial_Println("[RX %u/8] %02X  bits b0..b7=%s  DQ fin=%s  CNT=%u..%u us",
-            (unsigned)i+1U, (unsigned)badge_rom[i], bits, fins, (unsigned)min, (unsigned)max);
-    }
-    Serial_Println("[CRC] famille=%02X (attendu 01), calcule=%02X, recu=%02X",
-        (unsigned)badge_rom[0], (unsigned)ONEWIRE_CRC8(badge_rom,7), (unsigned)badge_rom[7]);
-    if (fin_basse) erreur_bus("DQ encore bas en fin de creneau");
-    else if (lecture_tardive) erreur_bus("Echantillonnage possiblement tardif (>15 us), voir CNT");
-    else if (!ROM_valide(badge_rom)) erreur_bus("Famille ou CRC incorrect");
-    else {
-        FLAG_BADGE |= FLAG_BADGE_VU;
-        LED_Carte(1U); LED_Rouge(0U); LED_Verte(1U);
-    }
-}
-
 void Gestion_Badge(void)
 {
-    if (MAE_Onewire_Badge != BADGE_REPOS && (uint32_t)(temps_ms-debut_transaction) > 50U) {
-        __disable_irq();
-        TIM3->DIER = 0U; TIM3->CR1 &= ~TIM_CR1_CEN;
-        TIM3->CCMR1 = OC1(FORCE_ACTIF) | OC2(FORCE_INACTIF);
-        TIM3->SR = 0U;
-        NVIC_ClearPendingIRQ(TIM3_IRQn);
+    if (MAE_Onewire_Badge != BADGE_REPOS &&
+        (uint32_t)(temps_ms - debut_transaction) >= TIMEOUT_TRANSACTION_MS) {
+        arreter_motif();
         MAE_Onewire_It = OW_IT_REPOS;
-        __enable_irq();
-        erreur_bus("Delai de transaction depasse, verifier TIM3/IRQ");
         MAE_Onewire_Badge = BADGE_REPOS;
+        erreur_bus("Timeout TIM3");
+        return;
     }
     switch (MAE_Onewire_Badge) {
     case BADGE_REPOS:
-        if (!prendre_demande_badge() || (uint32_t)(temps_ms-dernier_rapport) < 1000U) break;
-        dernier_rapport = temps_ms;
-        Serial_Println("[ESSAI %lu] PB4 au repos=%u", (unsigned long)++tentative,
-                       (unsigned)((GPIOB->IDR >> 4) & 1U));
-        if (!(GPIOB->IDR & (1U << 4))) {
-            erreur_bus("DQ bas avant reset. Verifier pull-up 4.7k vers 3V3, masse et contact.");
-            break;
+        if (!prendre_demande_badge()) break;
+        nombre_interrogations++;
+        if (GPIO_ReadPin(GPIOB, 4U) == GPIO_LOW) {
+            erreur_bus("DQ bas avant reset"); break;
         }
         debut_transaction = temps_ms;
         MAE_Onewire_Badge = BADGE_ATTENTE_RESET;
@@ -762,16 +829,11 @@ void Gestion_Badge(void)
         if (Status_Onewire & FLAG_IButton_Present) {
             MAE_Onewire_Badge = BADGE_ATTENTE_ENVOI;
             ENVOI_OCTET_ONEWIRE_NB(OW_READ_ROM);
-            break;
+        } else {
+            if (!diag_reset_end) erreur_bus("DQ bas apres reset");
+            else badge_absent();
+            MAE_Onewire_Badge = BADGE_REPOS;
         }
-        Serial_Println("[RESET] CNT=%u us, DQ lecture=%u, DQ fin=%u",
-              (unsigned)diag_reset_cnt, (unsigned)diag_reset_sample, (unsigned)diag_reset_end);
-        if (!diag_reset_end) erreur_bus("DQ reste bas apres reset. Reessayer badge debranche.");
-        else {
-            LED_Carte(0U); LED_Rouge(0U); LED_Verte(0U);
-            Serial_Println("[ABSENT] Aucune presence detectee.");
-        }
-        MAE_Onewire_Badge = BADGE_REPOS;
         break;
     case BADGE_ATTENTE_ENVOI:
         if (!(Status_Onewire & FLAG_Octet_Transmis)) break;
@@ -784,66 +846,248 @@ void Gestion_Badge(void)
         badge_rom[index_rom++] = Octet_data_Onewire;
         if (index_rom < OW_ROM_SIZE) LECTURE_OCTET_ONEWIRE_NB();
         else {
-            Serial_Println("[RESET] Presence, CNT=%u us, DQ lecture=0, DQ fin=1", (unsigned)diag_reset_cnt);
-            Serial_Println("[TX] READ ROM 0x33 envoye, bit faible en premier");
-            rapport_rom();
+            verifier_rom();
             MAE_Onewire_Badge = BADGE_REPOS;
         }
         break;
     }
 }
 
-/* ===== Programme principal : version finale du TP3 ===== */
 int main(void)
 {
-    uint32_t masque;
-
-    SystemCoreClockUpdate();
-    config_usart2(SystemCoreClock, 9600U);
-    init_led();
-
-    /* SysTick a 1 ms : temporisations et interrogation a 10 Hz. */
-    if (SysTick_Config(SystemCoreClock / 1000U) != 0U) {
-        Serial_Println("Erreur SysTick");
-        LED_Rouge(1U);
-        while (1) { }
-    }
-    NVIC_SetPriority(SysTick_IRQn, 3U);
-
-    Test_LED();
-
-    /* Initialiser le timer avant de connecter ses sorties aux GPIO. */
-    init_timer();
-    if (!timer_ok) {
-        Serial_Println("Erreur horloge TIM3");
-        LED_Rouge(1U);
-        while (1) { }
-    }
-    init_pin_onewire();
-    delay_ms(2U);
-    Serial_Println("[INIT] USART2 9600 8N1, HCLK=%lu Hz, TIM3 PSC=%u, tick=1 us", (unsigned long)SystemCoreClock, (unsigned)TIM3->PSC);
-    Serial_Println("[INIT] PB4=DQ drain ouvert, PB5=espion. Reset bas 500 us, lecture 570 us, fin 1020 us.");
-    Serial_Println("Etat PB4 au repos : %u", (unsigned)((GPIOB->IDR >> 4) & 1U));
-    Serial_Println("TP3 : attente du badge DS2401");
-
-    /* Repartir sur une periode complete apres le test LED. */
-    masque = __get_PRIMASK();
-    __disable_irq();
-    demande_badge = 0U;
-    tempo_100ms = 0U;
-    __set_PRIMASK(masque);
+    bool materiel_ok = init_materiel();
+    bool pret = false;
+    if (!materiel_ok) { LED_Rouge(1U); Serial_Println("Erreur initialisation"); }
+    else Serial_Println("TP3 NON BLOQUANT - %u Hz", (unsigned)FREQUENCE_BADGE_HZ);
 
     while (1) {
-        Gestion_Badge();
-
-        if (FLAG_BADGE & FLAG_BADGE_VU) {
-            Serial_Println("[OK DS2401] ROM: %02X %02X %02X %02X %02X %02X %02X %02X",
-                (unsigned)badge_rom[0], (unsigned)badge_rom[1],
-                (unsigned)badge_rom[2], (unsigned)badge_rom[3],
-                (unsigned)badge_rom[4], (unsigned)badge_rom[5],
-                (unsigned)badge_rom[6], (unsigned)badge_rom[7]);
-
-            FLAG_BADGE &= (uint8_t)~FLAG_BADGE_VU;
+        Serial_Service();
+        if (materiel_ok) {
+            if (!pret) {
+                if (Test_LED_NB()) { pret = true; relancer_tempo_badge(); }
+            } else {
+                Gestion_Badge();
+                envoyer_badge_si_vu();
+                /* Autres taches non bloquantes du projet ici. */
+            }
         }
     }
 }
+
+#else /* NON_BLOQUANT == 0 */
+/* ===============================================================
+ * PARTIE 2 : VERSION BLOQUANTE
+ * Chaque motif attend le semaphore leve par TIM3_CH3.
+ * =============================================================== */
+/*
+ * Envoie un caractère sur USART2
+ */
+void Serial_WriteChar(char c)
+{
+	/* Attendre que le registre de transmission soit vide */
+	while (!(USART2->SR & USART_SR_TXE))
+	{
+	}
+
+	/* Envoyer le caractère */
+	USART2->DR = (uint8_t)c;
+}
+
+/*
+ * Envoie une chaîne de caractères
+ */
+void Serial_WriteString(const char *str)
+{
+	while (*str != '\0')
+	{
+		Serial_WriteChar(*str);
+		str++;
+	}
+}
+
+static void delay_ms(uint32_t ms)
+{
+    uint32_t depart = temps_ms;
+    while ((uint32_t)(temps_ms - depart) < ms) { }
+}
+
+/* Test execute une seule fois au demarrage, avant la lecture du badge. */
+void Test_LED(void)
+{
+    LED_Rouge(0U);
+    LED_Verte(0U);
+
+    Serial_Println("Test LED rouge (PB0)");
+    LED_Rouge(1U);
+    delay_ms(500U);
+    LED_Rouge(0U);
+    delay_ms(200U);
+
+    Serial_Println("Test LED verte (PB1)");
+    LED_Verte(1U);
+    delay_ms(500U);
+    LED_Verte(0U);
+    delay_ms(200U);
+
+    Serial_Println("Fin du test LED");
+}
+
+static volatile uint16_t motif_sample_time;
+static volatile uint8_t motif_dq_fin;
+static bool erreur_timeout;
+static uint32_t debut_transaction;
+static bool transaction_en_cours;
+
+/* Partie 2.3 : interruption simple, sans machine a etats. */
+void TIM3_IRQHandler(void)
+{
+    if ((TIM3->SR & TIM_SR_CC2IF) && (TIM3->DIER & TIM_DIER_CC2IE)) {
+        etat_one_wire = (uint8_t)((GPIOB->IDR >> 4) & 1U);
+        motif_sample_time = (uint16_t)TIM3->CNT;
+        TIM3->SR = (uint16_t)~TIM_SR_CC2IF;
+    }
+    if ((TIM3->SR & TIM_SR_CC3IF) && (TIM3->DIER & TIM_DIER_CC3IE)) {
+        TIM3->CR1 &= ~TIM_CR1_CEN;
+        TIM3->DIER = 0U;
+        TIM3->SR = (uint16_t)~TIM_SR_CC3IF;
+        motif_dq_fin = (uint8_t)((GPIOB->IDR >> 4) & 1U);
+        TIM3->CCMR1 = OC1(FORCE_ACTIF) | OC2(FORCE_INACTIF);
+        Status_Onewire |= FLAG_Fin_Motif;
+        motif_one_wire_fini = 1U; /* Semaphore pour debloquer le main. */
+    }
+}
+
+/* ATTENTE BLOQUANTE : le main ne continue pas avant la fin du motif.
+ * Timeout de securite : 5 ms par motif ; 50 ms par transaction. */
+static bool attendre_fin_motif(void)
+{
+    uint32_t debut = temps_ms;
+    while (!motif_one_wire_fini) {
+        if ((uint32_t)(temps_ms - debut) >= 5U ||
+            (transaction_en_cours && (uint32_t)(temps_ms - debut_transaction) >= TIMEOUT_TRANSACTION_MS)) {
+            arreter_motif();
+            erreur_timeout = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Les cinq fonctions demandees page 4 du TP. */
+void RESET_ONEWIRE(void)
+{
+    erreur_timeout = false;
+    debut_transaction = temps_ms;
+    Status_Onewire = 0U;
+    motif_reset();
+    if (!attendre_fin_motif()) return;
+    diag_reset_cnt = motif_sample_time;
+    diag_reset_sample = etat_one_wire;
+    diag_reset_end = motif_dq_fin;
+    if (etat_one_wire == 0U && motif_dq_fin == 1U)
+        Status_Onewire |= FLAG_IButton_Present;
+}
+
+void ENVOI_BIT_ONEWIRE(unsigned char bit_a_envoyer)
+{
+    if (erreur_timeout) return;
+    motif_ecriture(bit_a_envoyer & 1U);
+    (void)attendre_fin_motif();
+}
+
+unsigned char LECTURE_BIT_ONEWIRE(void)
+{
+    if (erreur_timeout) return 0U;
+    motif_lecture();
+    if (!attendre_fin_motif()) return 0U;
+    return etat_one_wire;
+}
+
+void ENVOI_OCTET_ONEWIRE(unsigned char octet)
+{
+    uint8_t bit;
+    Status_Onewire &= (uint8_t)~FLAG_Octet_Transmis;
+    for (bit = 0U; bit < 8U && !erreur_timeout; ++bit)
+        ENVOI_BIT_ONEWIRE((unsigned char)((octet >> bit) & 1U));
+    if (!erreur_timeout) Status_Onewire |= FLAG_Octet_Transmis;
+}
+
+/* Index utilise uniquement pour conserver les diagnostics du dernier ROM. */
+static uint8_t index_rom;
+unsigned char LECTURE_OCTET_ONEWIRE(void)
+{
+    uint8_t bit, valeur, octet = 0U;
+    Status_Onewire &= (uint8_t)~FLAG_Octet_Recu;
+    for (bit = 0U; bit < 8U && !erreur_timeout; ++bit) {
+        valeur = LECTURE_BIT_ONEWIRE();
+        if (erreur_timeout) break;
+        octet |= (uint8_t)(valeur << bit);
+        if (index_rom < OW_ROM_SIZE) {
+            diag_read_cnt[index_rom][bit] = motif_sample_time;
+            diag_read_sample[index_rom][bit] = valeur;
+            diag_read_end[index_rom][bit] = motif_dq_fin;
+        }
+    }
+    if (!erreur_timeout) Status_Onewire |= FLAG_Octet_Recu;
+    return octet;
+}
+
+void Gestion_Badge(void)
+{
+    if (!prendre_demande_badge()) return;
+    nombre_interrogations++;
+    if (GPIO_ReadPin(GPIOB, 4U) == GPIO_LOW) {
+        erreur_bus("DQ bas avant reset"); return;
+    }
+    transaction_en_cours = true;
+    RESET_ONEWIRE();
+    if (erreur_timeout) { transaction_en_cours = false; erreur_bus("Timeout TIM3"); return; }
+    if (!(Status_Onewire & FLAG_IButton_Present)) {
+        transaction_en_cours = false;
+        if (!diag_reset_end) erreur_bus("DQ bas apres reset");
+        else badge_absent();
+        return;
+    }
+    ENVOI_OCTET_ONEWIRE(OW_READ_ROM);
+    for (index_rom = 0U; index_rom < OW_ROM_SIZE && !erreur_timeout; ++index_rom)
+        badge_rom[index_rom] = LECTURE_OCTET_ONEWIRE();
+    if (erreur_timeout) { transaction_en_cours = false; erreur_bus("Timeout TIM3"); return; }
+    transaction_en_cours = false;
+    verifier_rom();
+}
+
+int main(void)
+{
+    if (!init_materiel()) {
+        Serial_Println("Erreur initialisation"); LED_Rouge(1U);
+        while (1) { }
+    }
+    Serial_Println("TP3 BLOQUANT - %u Hz", (unsigned)FREQUENCE_BADGE_HZ);
+    Test_LED();
+    relancer_tempo_badge();
+
+    while (1) {
+#if TEST_MOTIF_BLOQUANT == 0
+        Gestion_Badge();
+        envoyer_badge_si_vu();
+#else
+        /* Partie 2.4 : pour observer chaque motif sur l'analyseur logique.
+         * Debrancher le badge pour les tests 2, 3 et 4. */
+        erreur_timeout = false;
+        debut_transaction = temps_ms;
+#if TEST_MOTIF_BLOQUANT == 1
+        RESET_ONEWIRE();
+        LED_Carte((Status_Onewire & FLAG_IButton_Present) != 0U);
+#elif TEST_MOTIF_BLOQUANT == 2
+        ENVOI_BIT_ONEWIRE(1U);
+#elif TEST_MOTIF_BLOQUANT == 3
+        ENVOI_BIT_ONEWIRE(0U);
+#elif TEST_MOTIF_BLOQUANT == 4
+        (void)LECTURE_BIT_ONEWIRE();
+#endif
+        if (erreur_timeout) LED_Rouge(1U);
+        delay_ms(1U);
+#endif
+    }
+}
+#endif /* NON_BLOQUANT */
